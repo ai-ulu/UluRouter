@@ -1,8 +1,12 @@
 name = "ulu-router"
 main = "src/index.ts"
 compatibility_date = "2024-12-01"
+compatibility_flags = ["nodejs_compat"]
 
 [vars]
+ULUCORE_URL = "https://ulucore-mcp.pages.dev"
 STACKMEMORY_URL = "https://stackmemory-mcp.pages.dev"
 AUTOQA_URL = "https://autoqa-mcp.pages.dev"
-ULUCORE_URL = "https://ulucore-mcp.pages.dev"
+
+[observability]
+enabled = true

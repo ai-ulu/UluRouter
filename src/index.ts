@@ -1,73 +1,107 @@
 /**
- * UluRouter v1.0.0 — Unified MCP Gateway
+ * UluRouter MCP v1.0
+ * Central gateway for UluCore + StackMemory + AutoQA
  *
- * Aggregates StackMemory + AutoQA + UluCore behind a single
- * Streamable HTTP MCP endpoint on Cloudflare Workers.
+ * Single MCP endpoint → routes to correct backend
+ * Also provides cross-stack orchestration tools
+ *
+ * Deploy: wrangler deploy
+ * Endpoint: https://ulu-router.agi-ulu-com-42.workers.dev/mcp
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { TOOL_REGISTRY, toolsByBackend, BACKENDS, type BackendId } from "./registry.js";
+import { TOOL_REGISTRY, BACKENDS, type BackendName } from "./registry.js";
 import {
   handleRouterStatus,
-  handleRouterRoute,
+  handleRouterListBackends,
+  handleRouterHealthCheck,
   handleRouterOrchestrate,
   routerStatusSchema,
-  routerRouteSchema,
   routerOrchestrateSchema,
+  type Env,
 } from "./router-tools.js";
-import { healthCheck, fetchToolList, proxyToolCall } from "./proxy.js";
+import { healthCheck, fetchToolsFromBackend, proxyToolCall } from "./proxy.js";
 
-// ─── Env interface ────────────────────────────────────────────────
-interface Env {
-  STACKMEMORY_URL: string;
-  AUTOQA_URL: string;
-  ULUCORE_URL: string;
-}
+// ─── Landing page HTML ────────────────────────────────────────────
+function renderLandingPage(): Response {
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>UluRouter MCP</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; max-width: 680px; margin: 0 auto; padding: 60px 20px; color: #1a1a1a; background: #fafafa; }
+    h1 { font-size: 2rem; font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 10px; }
+    .badge { display: inline-block; background: #16a34a; color: white; padding: 3px 12px; border-radius: 12px; font-size: 0.72rem; font-weight: 600; letter-spacing: 0.02em; }
+    .subtitle { color: #71717a; font-size: 0.95rem; margin: 8px 0 32px; line-height: 1.5; }
+    .endpoint { background: #18181b; color: #a1f4a1; border-radius: 10px; padding: 14px 18px; font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.85rem; margin: 16px 0; word-break: break-all; }
+    .hint { font-size: 0.82rem; color: #a1a1aa; margin: 8px 0 24px; }
+    .hint code { background: #e4e4e7; padding: 1px 6px; border-radius: 4px; font-size: 0.78rem; }
+    .stack { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; margin-top: 28px; }
+    .card { background: white; border: 1px solid #e4e4e7; border-radius: 12px; padding: 16px; transition: box-shadow 0.2s; }
+    .card:hover { box-shadow: 0 4px 12px rgba(0,0,0,0.08); }
+    .card-icon { font-size: 1.4rem; margin-bottom: 6px; }
+    .card h3 { margin: 0 0 4px; font-size: 0.92rem; font-weight: 600; }
+    .card p { margin: 0; font-size: 0.78rem; color: #71717a; line-height: 1.4; }
+    .tools { margin-top: 28px; }
+    .tools h2 { font-size: 1.1rem; margin-bottom: 12px; }
+    .tool-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .tool-item { background: white; border: 1px solid #e4e4e7; border-radius: 8px; padding: 10px 12px; font-size: 0.8rem; }
+    .tool-item .name { font-weight: 600; font-family: monospace; color: #6366f1; }
+    .tool-item .desc { color: #71717a; font-size: 0.75rem; margin-top: 2px; }
+    footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid #e4e4e7; color: #a1a1aa; font-size: 0.78rem; }
+    footer a { color: #6366f1; text-decoration: none; }
+    @media (max-width: 600px) { .stack { grid-template-columns: 1fr; } .tool-grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h1>🔀 UluRouter MCP</h1>
+  <span class="badge">v1.0.0 · LIVE</span>
+  <p class="subtitle">Central gateway for the ai-ulu MCP ecosystem.<br>Single endpoint, full stack — UluCore + StackMemory + AutoQA.</p>
+  <div class="endpoint">https://ulu-router.agi-ulu-com-42.workers.dev/mcp</div>
+  <p class="hint">Add to Claude Desktop with <code>"url": "https://ulu-router.agi-ulu-com-42.workers.dev/mcp"</code></p>
 
-// ─── Build the aggregated tool list from all backends ─────────────
-async function buildAggregatedTools(env: Env): Promise<{
-  tools: Array<{
-    name: string;
-    description: string;
-    inputSchema: object;
-    backend: BackendId;
-  }>;
-  errors: string[];
-}> {
-  const grouped = toolsByBackend();
-  const tools: Array<{
-    name: string;
-    description: string;
-    inputSchema: object;
-    backend: BackendId;
-  }> = [];
-  const errors: string[] = [];
+  <div class="stack">
+    <div class="card">
+      <div class="card-icon">🏛</div>
+      <h3>UluCore</h3>
+      <p>Policy, billing, auth, RBAC, webhooks</p>
+    </div>
+    <div class="card">
+      <div class="card-icon">🧠</div>
+      <h3>StackMemory</h3>
+      <p>Shared memory across AI coding tools</p>
+    </div>
+    <div class="card">
+      <div class="card-icon">🔬</div>
+      <h3>AutoQA</h3>
+      <p>Autonomous QA pipeline via MCP</p>
+    </div>
+  </div>
 
-  for (const id of Object.keys(BACKENDS) as BackendId[]) {
-    const urlKey = `${id.toUpperCase()}_URL` as keyof Env;
-    const base = env[urlKey];
-    if (!base) {
-      errors.push(`${id}: no URL configured`);
-      continue;
-    }
+  <div class="tools">
+    <h2>Router Tools</h2>
+    <div class="tool-grid">
+      <div class="tool-item"><span class="name">router_status</span><div class="desc">Health + latency for all backends</div></div>
+      <div class="tool-item"><span class="name">router_list_backends</span><div class="desc">List registered servers</div></div>
+      <div class="tool-item"><span class="name">router_health_check</span><div class="desc">Quick ping</div></div>
+      <div class="tool-item"><span class="name">router_orchestrate</span><div class="desc">Cross-stack workflows</div></div>
+    </div>
+  </div>
 
-    try {
-      const { tools: backendTools } = await fetchToolList(`${base}/mcp`);
-      for (const t of backendTools as any[]) {
-        tools.push({
-          name: t.name,
-          description: t.description || `Tool from ${BACKENDS[id].label}`,
-          inputSchema: t.inputSchema || { type: "object", properties: {} },
-          backend: id,
-        });
-      }
-    } catch (err: unknown) {
-      errors.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
+  <footer>
+    Built by <a href="https://github.com/ai-ulu">ai-ulu</a> · Part of the MCP Toolkit<br>
+    UluCore (policy) + StackMemory (memory) + AutoQA (quality) + UluRouter (gateway)
+  </footer>
+</body>
+</html>`;
 
-  return { tools, errors };
+  return new Response(html, {
+    headers: { "Content-Type": "text/html" },
+  });
 }
 
 // ─── Cloudflare Worker export ─────────────────────────────────────
@@ -88,75 +122,92 @@ export default {
       });
     }
 
-    // Health check endpoint
+    // Health check endpoint (JSON)
     if (url.pathname === "/health") {
       const backends: Record<string, unknown> = {};
-      for (const id of Object.keys(BACKENDS) as BackendId[]) {
+      for (const id of Object.keys(BACKENDS) as BackendName[]) {
         const urlKey = `${id.toUpperCase()}_URL` as keyof Env;
         const base = env[urlKey];
         if (base) {
-          backends[id] = await healthCheck(`${base}/mcp`);
+          const mcpUrl = base.endsWith("/mcp") ? base : `${base}/mcp`;
+          backends[id] = await healthCheck(mcpUrl);
         }
       }
-      return Response.json({ status: "ok", backends });
+      return Response.json({
+        status: "ok",
+        router: "ulu-router",
+        version: "1.0.0",
+        timestamp: new Date().toISOString(),
+        backends,
+      });
     }
 
     // MCP endpoint
-    if (url.pathname === "/mcp") {
+    if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
       const server = new McpServer({
-        name: "UluRouter",
+        name: "ulu-router",
         version: "1.0.0",
       });
 
-      // ── Router-native tools ──────────────────────────────────
+      // ── Router-native tools (handled locally) ────────────────
 
       server.tool(
         "router_status",
-        "Get health status, latency, and tool counts for all 3 backends (StackMemory, AutoQA, UluCore).",
+        "Get health status of all backends (UluCore, StackMemory, AutoQA) with latency and tool counts.",
         { detailed: routerStatusSchema.shape.detailed },
         async (args) => {
-          return handleRouterStatus(args, env as unknown as Record<string, string>);
+          return handleRouterStatus(args, env);
         },
       );
 
       server.tool(
-        "router_route",
-        "Route a tool call to the correct backend. Provide a tool name and arguments; UluRouter resolves the backend and proxies the call.",
-        { tool: routerRouteSchema.shape.tool, args: routerRouteSchema.shape.args },
-        async (args) => {
-          return handleRouterRoute(args, env as unknown as Record<string, string>);
+        "router_list_backends",
+        "List all registered backend servers with their URLs, descriptions, and categories.",
+        {},
+        async () => {
+          return handleRouterListBackends(env);
+        },
+      );
+
+      server.tool(
+        "router_health_check",
+        "Quick ping to verify the router itself is alive.",
+        {},
+        async () => {
+          return handleRouterHealthCheck();
         },
       );
 
       server.tool(
         "router_orchestrate",
-        "Run a cross-stack orchestration workflow: qa_with_memory (memory→scan→store), policy_gated_patch (patch→policy gate), full_pipeline (memory→scan→gate→store).",
-        { workflow: routerOrchestrateSchema.shape.workflow, params: routerOrchestrateSchema.shape.params },
+        "Run a cross-stack workflow. qa_with_memory: scan repo + recall context + save findings. policy_gated_patch: suggest patch + policy gate. full_pipeline: full end-to-end flow.",
+        {
+          workflow: routerOrchestrateSchema.shape.workflow,
+          repo: routerOrchestrateSchema.shape.repo,
+          context: routerOrchestrateSchema.shape.context,
+        },
         async (args) => {
-          return handleRouterOrchestrate(args, env as unknown as Record<string, string>);
+          return handleRouterOrchestrate(args, env);
         },
       );
 
       // ── Proxy all backend tools ──────────────────────────────
       // Register every backend tool as a passthrough.
-      // On call, the handler proxies to the correct backend.
-
-      const envMap = env as unknown as Record<string, string>;
+      // The real schema lives on the backend; we pass args through.
 
       for (const [toolName, backendId] of Object.entries(TOOL_REGISTRY)) {
-        const urlKey = `${backendId.toUpperCase()}_URL`;
-        const baseUrl = envMap[urlKey];
+        // Skip router-local tools (already registered above)
+        if (backendId === "router") continue;
+
+        const urlKey = `${backendId.toUpperCase()}_URL` as keyof Env;
+        const baseUrl = env[urlKey];
         if (!baseUrl) continue;
 
-        const mcpUrl = `${baseUrl}/mcp`;
+        const mcpUrl = baseUrl.endsWith("/mcp") ? baseUrl : `${baseUrl}/mcp`;
 
-        // We register the tool with a generic schema; the real schema
-        // lives on the backend. The MCP client will get the real schema
-        // when it calls tools/list on the backend directly, or when
-        // the aggregated list is served.
         server.tool(
           toolName,
-          `Proxied from ${BACKENDS[backendId].label}`,
+          `[${BACKENDS[backendId].label}] ${BACKENDS[backendId].description}`,
           {},   // generic schema — actual validation is on the backend
           async (args: Record<string, unknown>) => {
             const result = await proxyToolCall(mcpUrl, toolName, args);
@@ -183,7 +234,7 @@ export default {
       return transport.handleRequest(request);
     }
 
-    // 404 for everything else
-    return new Response("Not Found", { status: 404 });
+    // Landing page for root
+    return renderLandingPage();
   },
 };

@@ -1,7 +1,7 @@
 /**
  * UluRouter — MCP Proxy
- * Forwards tool-call requests to the correct backend MCP server
- * using the Streamable HTTP protocol.
+ * Forwards tool-call requests to backend MCP servers
+ * via the Streamable HTTP protocol.
  */
 
 export interface ProxyResult {
@@ -13,44 +13,77 @@ export interface ProxyResult {
 }
 
 /**
- * Forward a tools/list request to a backend and return the parsed result.
+ * Fetch tool list from a backend server.
+ * Handles both SSE and plain JSON responses.
  */
-export async function fetchToolList(backendUrl: string): Promise<{ tools: unknown[]; latency_ms: number }> {
-  const start = Date.now();
-  const resp = await fetch(backendUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/list",
-      params: {},
-    }),
-  });
+export async function fetchToolsFromBackend(backendUrl: string): Promise<{
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}[]> {
+  try {
+    const resp = await fetch(backendUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "tools-list",
+        method: "tools/list",
+        params: {},
+      }),
+    });
 
-  const latency_ms = Date.now() - start;
+    if (!resp.ok) return [];
 
-  if (!resp.ok) {
-    throw new Error(`Backend returned ${resp.status}`);
+    const body = await parseResponseBody(resp);
+    const parsed = JSON.parse(body);
+    return parsed?.result?.tools ?? [];
+  } catch {
+    return [];
   }
+}
 
-  // Streamable HTTP may return SSE or plain JSON
-  const contentType = resp.headers.get("content-type") || "";
-  let body: string;
+/**
+ * Proxy a full MCP request to a backend.
+ * Forwards the raw JSON-RPC body and returns the backend's response.
+ */
+export async function proxyToBackend(
+  backendUrl: string,
+  request: { jsonrpc: string; id: string | number; method: string; params?: Record<string, unknown> },
+): Promise<{ result?: unknown; error?: { code: number; message: string } }> {
+  try {
+    const resp = await fetch(backendUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+      },
+      body: JSON.stringify(request),
+    });
 
-  if (contentType.includes("text/event-stream")) {
-    body = await parseSSE(resp);
-  } else {
-    body = await resp.text();
+    if (!resp.ok) {
+      return { error: { code: -32603, message: `Backend error: ${resp.status} ${resp.statusText}` } };
+    }
+
+    const body = await parseResponseBody(resp);
+    const parsed = JSON.parse(body);
+
+    if (parsed.error) {
+      return { error: { code: parsed.error.code || -32603, message: parsed.error.message || "Backend error" } };
+    }
+
+    return { result: parsed.result };
+  } catch (err: unknown) {
+    return { error: { code: -32603, message: `Proxy error: ${err instanceof Error ? err.message : "Unknown"}` } };
   }
-
-  const parsed = JSON.parse(body);
-  const tools = parsed?.result?.tools || [];
-  return { tools, latency_ms };
 }
 
 /**
  * Forward a tools/call request to a backend.
+ * Returns structured ProxyResult with latency.
  */
 export async function proxyToolCall(
   backendUrl: string,
@@ -62,7 +95,10 @@ export async function proxyToolCall(
   try {
     const resp = await fetch(backendUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+      },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: crypto.randomUUID(),
@@ -77,15 +113,7 @@ export async function proxyToolCall(
       return { success: false, error: `Backend ${resp.status}`, backend: backendUrl, latency_ms };
     }
 
-    const contentType = resp.headers.get("content-type") || "";
-    let body: string;
-
-    if (contentType.includes("text/event-stream")) {
-      body = await parseSSE(resp);
-    } else {
-      body = await resp.text();
-    }
-
+    const body = await parseResponseBody(resp);
     const parsed = JSON.parse(body);
 
     if (parsed.error) {
@@ -123,24 +151,32 @@ export async function healthCheck(backendUrl: string): Promise<{
   latency_ms: number;
   error?: string;
 }> {
+  const start = Date.now();
   try {
-    const { tools, latency_ms } = await fetchToolList(backendUrl);
-    return { ok: true, tool_count: tools.length, latency_ms };
+    const tools = await fetchToolsFromBackend(backendUrl);
+    return { ok: true, tool_count: tools.length, latency_ms: Date.now() - start };
   } catch (err: unknown) {
-    return { ok: false, tool_count: 0, latency_ms: 0, error: err instanceof Error ? err.message : String(err) };
+    return { ok: false, tool_count: 0, latency_ms: Date.now() - start, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 /**
- * Parse SSE stream and return the first data payload.
+ * Parse response body — handles both SSE and plain JSON.
  */
-async function parseSSE(resp: Response): Promise<string> {
-  const text = await resp.text();
-  const lines = text.split("\n");
-  for (const line of lines) {
-    if (line.startsWith("data: ")) {
-      return line.slice(6);
+async function parseResponseBody(resp: Response): Promise<string> {
+  const contentType = resp.headers.get("content-type") || "";
+
+  if (contentType.includes("text/event-stream")) {
+    const text = await resp.text();
+    const lines = text.split("\n");
+    // Return the first data: line that has valid JSON
+    for (const line of lines) {
+      if (line.startsWith("data: ")) {
+        return line.slice(6);
+      }
     }
+    throw new Error("No data line found in SSE response");
   }
-  throw new Error("No data line found in SSE response");
+
+  return await resp.text();
 }

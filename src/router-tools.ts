@@ -1,54 +1,75 @@
 /**
- * UluRouter — Router-specific tools + Orchestration
+ * UluRouter — Router-local tools + Orchestration
  * These tools are served directly by UluRouter and are NOT proxied.
  */
 
 import { z } from "zod";
-import { toolsByBackend, BACKENDS, type BackendId } from "./registry.js";
-import { healthCheck, proxyToolCall } from "./proxy.js";
+import { toolsByBackend, BACKENDS, type BackendName } from "./registry.js";
+import { healthCheck, proxyToBackend, proxyToolCall } from "./proxy.js";
 
-// ─── router_status ────────────────────────────────────────────────
+// ─── Env interface ────────────────────────────────────────────────
+export interface Env {
+  ULUCORE_URL: string;
+  STACKMEMORY_URL: string;
+  AUTOQA_URL: string;
+}
+
+// ─── Schemas ──────────────────────────────────────────────────────
 
 export const routerStatusSchema = z.object({
   detailed: z.boolean().default(false).describe("Include per-backend tool list"),
 });
 
+export const routerOrchestrateSchema = z.object({
+  workflow: z.enum(["qa_with_memory", "policy_gated_patch", "full_pipeline"]).describe("Which orchestration workflow to run"),
+  repo: z.string().default(".").describe("Repository path (optional)"),
+  context: z.string().default("project constraints and recent decisions").describe("Context hint for memory recall (optional)"),
+});
+
+// ─── router_status — full system health snapshot ──────────────────
+
 export async function handleRouterStatus(
   args: { detailed?: boolean },
-  env: Record<string, string>,
+  env: Env,
 ) {
   const grouped = toolsByBackend();
   const backends: Record<string, unknown> = {};
 
-  for (const id of Object.keys(BACKENDS) as BackendId[]) {
-    const urlKey = `${id.toUpperCase()}_URL`;
-    const base = env[urlKey] || env[`${id}_url`] || "";
-    const mcpUrl = base ? `${base}/mcp` : "";
+  for (const id of Object.keys(BACKENDS) as BackendName[]) {
+    const urlKey = `${id.toUpperCase()}_URL` as keyof Env;
+    const base = env[urlKey];
+    const mcpUrl = base ? (base.endsWith("/mcp") ? base : `${base}/mcp`) : "";
     const health = mcpUrl ? await healthCheck(mcpUrl) : { ok: false, tool_count: 0, latency_ms: 0, error: "No URL configured" };
 
     backends[id] = {
       label: BACKENDS[id].label,
       url: base,
-      status: health.ok ? "healthy" : "unhealthy",
-      tool_count: health.tool_count,
-      latency_ms: health.latency_ms,
+      status: health.ok ? "online" : "offline",
+      toolCount: health.tool_count,
+      latencyMs: health.latency_ms,
+      category: BACKENDS[id].category,
       error: health.error || undefined,
       tools: args.detailed ? grouped[id] : undefined,
     };
   }
 
   const totalTools = Object.values(backends).reduce(
-    (sum, b: any) => sum + (b.tool_count || 0), 0,
+    (sum, b: any) => sum + (b.toolCount || 0), 0,
   );
+
+  const allOnline = Object.values(backends).every((b: any) => b.status === "online");
+  const anyOffline = Object.values(backends).some((b: any) => b.status === "offline");
 
   return {
     content: [
       {
         type: "text" as const,
         text: JSON.stringify({
-          router: "UluRouter v1.0.0",
-          total_tools: totalTools,
-          backend_count: 3,
+          router: "ulu-router",
+          version: "1.0.0",
+          overallStatus: allOnline ? "healthy" : anyOffline ? "degraded" : "partial",
+          totalTools,
+          backendCount: 3,
           backends,
         }, null, 2),
       },
@@ -56,126 +77,107 @@ export async function handleRouterStatus(
   };
 }
 
-// ─── router_route ─────────────────────────────────────────────────
+// ─── router_list_backends — shows registered backends ─────────────
 
-export const routerRouteSchema = z.object({
-  tool: z.string().describe("Tool name to route"),
-  args: z.record(z.unknown()).default({}).describe("Arguments for the tool"),
-});
-
-export async function handleRouterRoute(
-  args: { tool: string; args?: Record<string, unknown> },
-  env: Record<string, string>,
-) {
-  const { resolveBackend } = await import("./registry.js");
-  const backendUrl = resolveBackend(args.tool, env);
-
-  if (!backendUrl) {
-    return {
-      content: [
-        {
-          type: "text" as const,
-          text: JSON.stringify({
-            error: `Unknown tool: ${args.tool}`,
-            hint: "Use router_status to see all available tools.",
-          }),
-        },
-      ],
-      isError: true,
-    };
-  }
-
-  const result = await proxyToolCall(backendUrl, args.tool, args.args || {});
-
+export async function handleRouterListBackends(env: Env) {
   return {
     content: [
       {
         type: "text" as const,
         text: JSON.stringify({
-          tool: args.tool,
-          backend: result.backend,
-          success: result.success,
-          latency_ms: result.latency_ms,
-          data: result.data,
-          error: result.error,
+          backends: Object.values(BACKENDS).map((b) => ({
+            name: b.name,
+            label: b.label,
+            url: b.url || "configured at runtime",
+            description: b.description,
+            category: b.category,
+            color: b.color,
+          })),
         }, null, 2),
       },
     ],
-    isError: !result.success,
   };
 }
 
-// ─── router_orchestrate ───────────────────────────────────────────
+// ─── router_health_check — quick ping ─────────────────────────────
 
-export const orchestrateWorkflow = z.enum([
-  "qa_with_memory",
-  "policy_gated_patch",
-  "full_pipeline",
-]);
+export async function handleRouterHealthCheck() {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({
+          status: "ok",
+          router: "ulu-router",
+          version: "1.0.0",
+          timestamp: new Date().toISOString(),
+        }),
+      },
+    ],
+  };
+}
 
-export const routerOrchestrateSchema = z.object({
-  workflow: orchestrateWorkflow.describe("Which orchestration workflow to run"),
-  params: z.record(z.unknown()).default({}).describe("Workflow-specific parameters"),
-});
+// ─── router_orchestrate — cross-stack workflow execution ──────────
 
 export async function handleRouterOrchestrate(
-  args: { workflow: string; params?: Record<string, unknown> },
-  env: Record<string, string>,
+  args: { workflow: string; repo?: string; context?: string },
+  env: Env,
 ) {
-  const p = args.params || {};
+  const repo = args.repo || ".";
+  const contextHint = args.context || "project constraints and recent decisions";
 
   switch (args.workflow) {
     // ── qa_with_memory ──────────────────────────────────────
     case "qa_with_memory": {
-      // Step 1: Pull context from StackMemory
-      const smUrl = `${env.STACKMEMORY_URL}/mcp`;
-      const keyword = (p.keyword as string) || "project";
-      const memResult = await proxyToolCall(smUrl, "search_memories", {
-        keyword,
-        limit: 5,
-      });
+      const steps: { step: string; result: unknown; status: string }[] = [];
 
-      // Step 2: Run AutoQA scan with memory context
-      const aqUrl = `${env.AUTOQA_URL}/mcp`;
-      const target = (p.target as string) || "current-project";
-      const qaResult = await proxyToolCall(aqUrl, "autoqa_scan_repo", {
-        repo_data: JSON.stringify({ target, context: memResult.success ? memResult.data : "no memory context" }),
+      // Step 1: Recall existing project context from StackMemory
+      const memoryResult = await proxyToBackend(`${env.STACKMEMORY_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "orch-1",
+        method: "tools/call",
+        params: {
+          name: "search_memories",
+          arguments: { keyword: contextHint, limit: 5 },
+        },
       });
+      steps.push({ step: "recall_context", result: memoryResult.result, status: memoryResult.error ? "error" : "ok" });
 
-      // Step 3: Store QA findings back to StackMemory
-      const storeResult = await proxyToolCall(smUrl, "store_memory", {
-        content: `AutoQA scan results for ${target}: ${JSON.stringify(qaResult.data)?.slice(0, 500)}`,
-        type: "fact",
-        tags: ["autoqa", "scan", target],
+      // Step 2: Run AutoQA scan with that context
+      const scanResult = await proxyToBackend(`${env.AUTOQA_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "orch-2",
+        method: "tools/call",
+        params: {
+          name: "autoqa_scan_repo",
+          arguments: {
+            repo_data: JSON.stringify({ repo, context: memoryResult.result }),
+          },
+        },
       });
+      steps.push({ step: "scan_repo", result: scanResult.result, status: scanResult.error ? "error" : "ok" });
+
+      // Step 3: Save scan findings back to StackMemory
+      const saveResult = await proxyToBackend(`${env.STACKMEMORY_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "orch-3",
+        method: "tools/call",
+        params: {
+          name: "store_memory",
+          arguments: {
+            content: JSON.stringify(scanResult.result)?.slice(0, 800),
+            type: "fact",
+            tags: ["autoqa", "scan", repo],
+          },
+        },
+      });
+      steps.push({ step: "save_findings", result: saveResult.result, status: saveResult.error ? "error" : "ok" });
 
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({
-              workflow: "qa_with_memory",
-              steps: {
-                "1_memory_pull": {
-                  success: memResult.success,
-                  latency_ms: memResult.latency_ms,
-                  data: memResult.data,
-                  error: memResult.error,
-                },
-                "2_autoqa_scan": {
-                  success: qaResult.success,
-                  latency_ms: qaResult.latency_ms,
-                  data: qaResult.data,
-                  error: qaResult.error,
-                },
-                "3_store_findings": {
-                  success: storeResult.success,
-                  latency_ms: storeResult.latency_ms,
-                  data: storeResult.data,
-                  error: storeResult.error,
-                },
-              },
-            }, null, 2),
+            text: JSON.stringify({ workflow: "qa_with_memory", steps, completedAt: new Date().toISOString() }, null, 2),
           },
         ],
       };
@@ -183,48 +185,39 @@ export async function handleRouterOrchestrate(
 
     // ── policy_gated_patch ──────────────────────────────────
     case "policy_gated_patch": {
-      // Step 1: AutoQA suggests a patch
-      const aqUrl = `${env.AUTOQA_URL}/mcp`;
-      const target = (p.target as string) || "current-project";
-      const patchResult = await proxyToolCall(aqUrl, "autoqa_suggest_patch", {
-        repo_id: target,
-        file_path: (p.file_path as string) || "src/index.ts",
-        issue_description: (p.issue_description as string) || "security vulnerability detected",
-      });
+      const steps: { step: string; result: unknown; status: string }[] = [];
 
-      // Step 2: Run through UluCore policy gate
-      const ucUrl = `${env.ULUCORE_URL}/mcp`;
-      const gateResult = await proxyToolCall(ucUrl, "process_action", {
-        action_type: "deploy",
-        resource_id: target,
-        user_id: (p.user_id as string) || "router",
-        metadata: {
-          patch: patchResult.data,
-          source: "autoqa",
+      // Step 1: AutoQA suggest patch
+      const patchResult = await proxyToBackend(`${env.AUTOQA_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "orch-1",
+        method: "tools/call",
+        params: { name: "autoqa_suggest_patch", arguments: { repo_id: repo } },
+      });
+      steps.push({ step: "suggest_patch", result: patchResult.result, status: patchResult.error ? "error" : "ok" });
+
+      // Step 2: UluCore policy gate — should we apply?
+      const policyResult = await proxyToBackend(`${env.ULUCORE_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "orch-2",
+        method: "tools/call",
+        params: {
+          name: "simulate_policy",
+          arguments: {
+            action_type: "patch_apply",
+            resource_id: repo,
+            user_id: "router",
+            metadata: { patch: patchResult.result, source: "autoqa" },
+          },
         },
       });
+      steps.push({ step: "policy_gate", result: policyResult.result, status: policyResult.error ? "error" : "ok" });
 
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({
-              workflow: "policy_gated_patch",
-              steps: {
-                "1_patch_suggestion": {
-                  success: patchResult.success,
-                  latency_ms: patchResult.latency_ms,
-                  data: patchResult.data,
-                  error: patchResult.error,
-                },
-                "2_policy_gate": {
-                  success: gateResult.success,
-                  latency_ms: gateResult.latency_ms,
-                  data: gateResult.data,
-                  error: gateResult.error,
-                },
-              },
-            }, null, 2),
+            text: JSON.stringify({ workflow: "policy_gated_patch", steps, completedAt: new Date().toISOString() }, null, 2),
           },
         ],
       };
@@ -232,64 +225,76 @@ export async function handleRouterOrchestrate(
 
     // ── full_pipeline ───────────────────────────────────────
     case "full_pipeline": {
-      const results: Record<string, unknown> = {};
+      const steps: { step: string; result: unknown; status: string }[] = [];
 
-      // Step 1: Pull memory context
-      const smUrl = `${env.STACKMEMORY_URL}/mcp`;
-      const keyword = (p.keyword as string) || "project";
-      const memResult = await proxyToolCall(smUrl, "search_memories", { keyword, limit: 5 });
-      results["1_memory_context"] = {
-        success: memResult.success,
-        latency_ms: memResult.latency_ms,
-        data: memResult.data,
-      };
+      // Step 1: Recall context from StackMemory
+      const memoryResult = await proxyToBackend(`${env.STACKMEMORY_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "fp-1",
+        method: "tools/call",
+        params: { name: "search_memories", arguments: { keyword: contextHint, limit: 5 } },
+      });
+      steps.push({ step: "recall_context (StackMemory)", result: memoryResult.result, status: memoryResult.error ? "error" : "ok" });
 
       // Step 2: Run AutoQA scan
-      const aqUrl = `${env.AUTOQA_URL}/mcp`;
-      const target = (p.target as string) || "current-project";
-      const qaResult = await proxyToolCall(aqUrl, "autoqa_scan_repo", {
-        repo_data: JSON.stringify({ target, context: memResult.success ? memResult.data : "" }),
+      const scanResult = await proxyToBackend(`${env.AUTOQA_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "fp-2",
+        method: "tools/call",
+        params: {
+          name: "autoqa_scan_repo",
+          arguments: { repo_data: JSON.stringify({ repo, context: memoryResult.result }) },
+        },
       });
-      results["2_autoqa_scan"] = {
-        success: qaResult.success,
-        latency_ms: qaResult.latency_ms,
-        data: qaResult.data,
-      };
+      steps.push({ step: "scan_repo (AutoQA)", result: scanResult.result, status: scanResult.error ? "error" : "ok" });
 
-      // Step 3: Policy gate the scan results
-      const ucUrl = `${env.ULUCORE_URL}/mcp`;
-      const gateResult = await proxyToolCall(ucUrl, "process_action", {
-        action_type: "deploy",
-        resource_id: target,
-        user_id: (p.user_id as string) || "router",
-        metadata: { scan: qaResult.data },
+      // Step 3: Impact analysis
+      const impactResult = await proxyToBackend(`${env.AUTOQA_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "fp-3",
+        method: "tools/call",
+        params: { name: "autoqa_impact_analysis", arguments: { repo_id: repo } },
       });
-      results["3_policy_gate"] = {
-        success: gateResult.success,
-        latency_ms: gateResult.latency_ms,
-        data: gateResult.data,
-      };
+      steps.push({ step: "impact_analysis (AutoQA)", result: impactResult.result, status: impactResult.error ? "error" : "ok" });
 
-      // Step 4: Store pipeline results back to memory
-      const storeResult = await proxyToolCall(smUrl, "store_memory", {
-        content: `Full pipeline for ${target}: scan=${qaResult.success ? "ok" : "fail"}, gate=${gateResult.success ? "approved" : "rejected"}`,
-        type: "fact",
-        tags: ["pipeline", "autoqa", "ulucore", target],
+      // Step 4: Policy gate
+      const policyResult = await proxyToBackend(`${env.ULUCORE_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "fp-4",
+        method: "tools/call",
+        params: {
+          name: "simulate_policy",
+          arguments: {
+            action_type: "deploy",
+            resource_id: repo,
+            user_id: "router",
+            metadata: { scan: scanResult.result, impact: impactResult.result },
+          },
+        },
       });
-      results["4_store_results"] = {
-        success: storeResult.success,
-        latency_ms: storeResult.latency_ms,
-        data: storeResult.data,
-      };
+      steps.push({ step: "policy_gate (UluCore)", result: policyResult.result, status: policyResult.error ? "error" : "ok" });
+
+      // Step 5: Save to memory
+      const saveResult = await proxyToBackend(`${env.STACKMEMORY_URL}/mcp`, {
+        jsonrpc: "2.0",
+        id: "fp-5",
+        method: "tools/call",
+        params: {
+          name: "store_memory",
+          arguments: {
+            content: `Full pipeline for ${repo}: scan=${scanResult.error ? "error" : "ok"}, policy=${policyResult.error ? "error" : "ok"}`,
+            type: "fact",
+            tags: ["pipeline", "autoqa", "ulucore", repo],
+          },
+        },
+      });
+      steps.push({ step: "save_findings (StackMemory)", result: saveResult.result, status: saveResult.error ? "error" : "ok" });
 
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({
-              workflow: "full_pipeline",
-              steps: results,
-            }, null, 2),
+            text: JSON.stringify({ workflow: "full_pipeline", steps, completedAt: new Date().toISOString() }, null, 2),
           },
         ],
       };
